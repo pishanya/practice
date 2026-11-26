@@ -18,6 +18,10 @@ dependencies = [
 ]
 
 
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
 [tool.alembic]
 
 # path to migration scripts.
