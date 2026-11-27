@@ -11,3 +11,4 @@ wheels/
 
 # Local configuration
 .env
+/scripts/seed_dev_users.local.sql
