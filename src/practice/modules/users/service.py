@@ -14,6 +14,8 @@ class UserService:
 
     async def get_user(self, user_id: int) -> User | None:
         return await self.user_repository.get_one_or_none(user_id=user_id)
+    async def get_user_by_username(self, username: str) -> User | None:
+        return await self.user_repository.get_one_or_none(username=username)
 
 
 async def get_user_service(

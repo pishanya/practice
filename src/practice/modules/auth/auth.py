@@ -1,49 +1,65 @@
-from fastapi import HTTPException, APIRouter, Depends
+from fastapi import HTTPException, APIRouter, Depends, status
 import jwt
 import time
 from typing import Annotated
 import hashlib
 import secrets
+import asyncio
+from loguru import logger
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from practice.config import config
-from practice.infrastructure.db.engine import get_session
-
+from practice.modules.auth.schemas import LoginRequest
+from practice.modules.users.service import get_user_service, UserService
 router = APIRouter()
 
 def generate_jwt(payload: dict, secret: str, alg: str) -> str:
-    return jwt.encode(
-        payload=payload,
-        key=secret,
-        algorithm=alg
-    )
+    return
 
-@router.post('/login')
+password_hasher = PasswordHasher()
+DUMMY_HASH = password_hasher.hash(secrets.token_urlsafe(32))
+
+@router.post("/login")
 async def login(
-    request: GetToken,
-    session: Annotated[AsyncSession, Depends(get_session)]
+    request: LoginRequest,
+    user_service: Annotated[UserService, Depends(get_user_service)],
 ):
-    user = users.get(request.user_id, None)
-    if user is None:
-        raise HTTPException(status_code=400)
-    if user.hashed_pass != hashlib.sha256(request.password.encode()).digest().hex():
-        raise HTTPException(status_code=400, detail={"msg": "invalid password"})
+    user = await user_service.get_user_by_username(username=request.username)
+    stored_hash = user.password_hash if user is not None else None
+
+    try:
+        password_ok = await asyncio.to_thread(
+            password_hasher.verify,
+            stored_hash if stored_hash is not None else DUMMY_HASH,
+            request.password.get_secret_value(),
+        )
+    except VerifyMismatchError:
+        password_ok = False
+    except (InvalidHashError, VerificationError):
+        logger.error("Argon2 password verification failed")
+        password_ok = False
+
+    if stored_hash is None or not password_ok:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid username or password",
+        )
+
     payload = {
         'sub': str(user.user_id), 
         'role': user.role, 
         'exp': time.time() + config.jwt.access_token_ttl_seconds
     }
-    access_token = generate_jwt(
-        payload=payload, 
-        secret=config.jwt.signing_key,
-        alg=config.jwt.algorithm,
+    access_token = jwt.encode(
+        payload=payload,
+        key=config.jwt.signing_key,
+        algorithm=config.jwt.algorithm
     )
-    refresh_token = secrets.token_bytes(32)
-    refresh_storage[hashlib.sha256(refresh_token).digest()] = user.user_id
+
     return {
-        'access_token': access_token,
-        'refresh_token': refresh_token.hex()
+        'access_token': access_token
     }
 
 @router.post('/refresh')
