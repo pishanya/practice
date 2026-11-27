@@ -6,3 +6,4 @@ class UserResponse(BaseModel):
 
     user_id: int
     name: str
+    role: str
