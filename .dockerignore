@@ -2,5 +2,6 @@
 .venv
 .env
 .env.*
+.keys/
 **/__pycache__
 **/*.pyc

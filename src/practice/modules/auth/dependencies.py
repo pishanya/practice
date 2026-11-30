@@ -1,12 +1,19 @@
+from typing import Annotated
+
+import jwt
+from asyncpg import Connection
 from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from typing import Annotated
-import jwt
-from practice.config import config
+
+from practice.config import JWT_ALGORITHM, config
+from practice.infrastructure.db.engine import get_connection
+from practice.modules.auth.repository import AuthSessionRepository, RefreshTokenRepository
+from practice.modules.auth.service import AuthService
+from practice.modules.users.repository import UserRepository
 
 bearer = HTTPBearer(auto_error=False)
 
-# функция получения из header authorization: Bearer <jwt_token> значения user_id 
+
 async def get_current_user_id(
     credentials: Annotated[
         HTTPAuthorizationCredentials | None, Depends(bearer)
@@ -24,12 +31,23 @@ async def get_current_user_id(
     try:
         payload = jwt.decode(
             credentials.credentials,
-            config.jwt.secret.get_secret_value(),
-            algorithms=[config.jwt.algorithm],
-            options={"require": ["sub", "exp"]},
+            config.jwt.verification_key,
+            algorithms=[JWT_ALGORITHM],
+            issuer=config.jwt.issuer,
+            audience=config.jwt.audience,
+            options={"require": ["sub", "exp", "iss", "aud"], "strict_aud": True},
         )
         return int(payload["sub"])
     except (jwt.InvalidTokenError, ValueError) as exc:
         raise unauthorized from exc
 
 
+async def get_auth_service(
+    connection: Annotated[Connection, Depends(get_connection)],
+) -> AuthService:
+    return AuthService(
+        session_repository=AuthSessionRepository(connection),
+        refresh_repository=RefreshTokenRepository(connection),
+        user_repository=UserRepository(connection),
+        transaction=lambda: connection.transaction(isolation="read_committed"),
+    )

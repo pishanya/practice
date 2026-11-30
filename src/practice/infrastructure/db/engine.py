@@ -1,12 +1,28 @@
-from typing import AsyncIterator
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from asyncpg import Connection, Pool, create_pool
+
+_pool: Pool | None = None
 
 
-# asyncpg reads connection settings from PG* environment variables. See README.md.
-engine = create_async_engine("postgresql+asyncpg://")
-session_factory = async_sessionmaker(engine, expire_on_commit=False)
+@asynccontextmanager
+async def open_pool(dsn: str) -> AsyncGenerator[None, None]:
+    global _pool
 
-async def get_session() -> AsyncIterator[AsyncSession]:
-    async with session_factory() as session:
-        yield session
+    async with create_pool(dsn, min_size=1) as pool:
+        if _pool is not None:
+            raise RuntimeError("Database pool is already initialized")
+        _pool = pool
+        try:
+            yield
+        finally:
+            _pool = None
+
+
+async def get_connection() -> AsyncGenerator[Connection, None]:
+    pool = _pool
+    if pool is None:
+        raise RuntimeError("Database pool is not initialized")
+    async with pool.acquire() as connection:
+        yield connection
