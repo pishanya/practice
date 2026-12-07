@@ -1,113 +1,89 @@
-from collections.abc import Callable, Coroutine
-from datetime import UTC, datetime
-from typing import Annotated, Any
+from urllib.parse import parse_qs
 
-from fastapi import (
-    APIRouter,
-    Cookie,
-    Depends,
-    Header,
-    HTTPException,
-    Request,
-    Response,
-    status,
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
+
+from practice.modules.auth.dependencies import (
+    Service,
+    attempt_name,
+    cookie_name,
+    require_origin,
+    secure,
 )
-from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
-from fastapi.routing import APIRoute
+from practice.modules.auth.exceptions import InvalidLogin, InvalidLogout
 
-from practice.config import config
-from practice.modules.auth.dependencies import get_auth_service
-from practice.modules.auth.exceptions import InvalidCredentialsError, InvalidRefreshTokenError
-from practice.modules.auth.schemas import IssuedTokens, LoginRequest, TokenResponse
-from practice.modules.auth.service import AuthService
-
-REFRESH_COOKIE = "refresh_token"
+router = APIRouter(prefix="/auth")
+logout_cookie = ("__Host-" if secure else "") + "practice_logout"
+headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+cookie_options = {"httponly": True, "secure": secure, "samesite": "lax", "path": "/"}
 
 
-class AuthRoute(APIRoute):
-    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
-        handler = super().get_route_handler()
-
-        async def handle(request: Request) -> Response:
-            try:
-                return await handler(request)
-            except RequestValidationError as exc:
-                detail = [
-                    {"loc": error["loc"], "msg": error["msg"], "type": error["type"]}
-                    for error in exc.errors()
-                ]
-                return JSONResponse(
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    content={"detail": detail},
-                )
-
-        return handle
+@router.get("/login")
+async def login(service: Service) -> RedirectResponse:
+    url, browser = await service.begin()
+    response = RedirectResponse(url, status_code=303, headers=headers)
+    response.set_cookie(attempt_name, browser, max_age=300, **cookie_options)
+    return response
 
 
-def require_origin(origin: Annotated[str | None, Header()] = None) -> None:
-    if origin != str(config.auth.origin).removesuffix("/"):
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Invalid request origin")
-
-
-router = APIRouter(dependencies=[Depends(require_origin)], route_class=AuthRoute)
-Service = Annotated[AuthService, Depends(get_auth_service)]
-RefreshCookie = Annotated[str | None, Cookie(alias=REFRESH_COOKIE)]
-
-
-def _token_response(response: Response, tokens: IssuedTokens) -> TokenResponse:
-    remaining_seconds = int((tokens.refresh_expires_at - datetime.now(UTC)).total_seconds())
-    response.set_cookie(
-        REFRESH_COOKIE,
-        tokens.refresh_token,
-        max_age=max(0, remaining_seconds),
-        path="/",
-        secure=config.auth.origin.scheme == "https",
-        httponly=True,
-        samesite="strict",
+@router.get("/callback")
+async def callback(request: Request, service: Service) -> RedirectResponse:
+    query = request.query_params
+    if len(query.getlist("state")) != 1 or len(query.getlist("code")) > 1:
+        raise InvalidLogin
+    cookie = await service.finish(
+        query["state"],
+        request.cookies.get(attempt_name, ""),
+        None if "error" in query else query.get("code"),
+        request.cookies.get(cookie_name),
     )
-    response.headers["Cache-Control"] = "no-store"
-    return TokenResponse(access_token=tokens.access_token, expires_in=tokens.expires_in)
+    response = RedirectResponse("/users/user", status_code=303, headers=headers)
+    response.delete_cookie(attempt_name, **cookie_options)
+    response.set_cookie(cookie_name, cookie, **cookie_options)
+    return response
 
 
-@router.post("/login")
-async def login(
-    request: LoginRequest,
-    response: Response,
-    service: Service,
-    refresh_token: RefreshCookie = None,
-) -> TokenResponse:
+@router.post("/logout", dependencies=[Depends(require_origin)])
+async def logout(request: Request, service: Service) -> RedirectResponse:
+    cookie = request.cookies.get(cookie_name)
+    url, pending = await service.logout(cookie)
+    response = RedirectResponse(url, status_code=303, headers=headers)
+    response.delete_cookie(cookie_name, **cookie_options)
+    response.delete_cookie(attempt_name, **cookie_options)
+    if pending:
+        response.set_cookie(logout_cookie, cookie, max_age=300, **cookie_options)
+    return response
+
+
+@router.get("/logout/callback")
+async def logout_complete(request: Request, service: Service) -> HTMLResponse:
+    states = request.query_params.getlist("state")
+    if len(states) != 1:
+        raise InvalidLogout
+    await service.finish_logout(request.cookies.get(logout_cookie), states[0])
+    response = HTMLResponse("Вы вышли из приложения.", headers=headers)
+    response.delete_cookie(logout_cookie, **cookie_options)
+    return response
+
+
+@router.post("/backchannel-logout")
+async def backchannel_logout(request: Request, service: Service) -> Response:
+    if (
+        request.headers.get("content-type", "").split(";")[0].strip().lower()
+        != "application/x-www-form-urlencoded"
+    ):
+        raise InvalidLogout
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 32768:
+            raise InvalidLogout
+        body.extend(chunk)
     try:
-        tokens = await service.login(
-            request.username, request.password.get_secret_value(), refresh_token
-        )
-    except InvalidCredentialsError as exc:
-        raise HTTPException(
-            status.HTTP_401_UNAUTHORIZED, "Invalid username or password"
-        ) from exc
-    return _token_response(response, tokens)
-
-
-@router.post("/refresh")
-async def refresh(
-    response: Response, service: Service, refresh_token: RefreshCookie = None
-) -> TokenResponse:
-    try:
-        tokens = await service.refresh(refresh_token)
-    except InvalidRefreshTokenError as exc:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid refresh token") from exc
-    return _token_response(response, tokens)
-
-
-@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
-async def logout(
-    response: Response, service: Service, refresh_token: RefreshCookie = None
-) -> None:
-    await service.logout(refresh_token)
-    response.delete_cookie(
-        REFRESH_COOKIE,
-        path="/",
-        secure=config.auth.origin.scheme == "https",
-        httponly=True,
-        samesite="strict",
-    )
+        form = parse_qs(body.decode("ascii"), keep_blank_values=True, max_num_fields=16)
+    except ValueError:
+        raise InvalidLogout from None
+    tokens = form.get("logout_token", [])
+    if len(tokens) != 1 or not tokens[0]:
+        raise InvalidLogout
+    await service.backchannel_logout(tokens[0])
+    return Response(status_code=200, headers=headers | {"Pragma": "no-cache"})

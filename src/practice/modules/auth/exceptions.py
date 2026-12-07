@@ -1,6 +1,14 @@
-class InvalidCredentialsError(Exception):
+class InvalidLogin(Exception):
     pass
 
 
-class InvalidRefreshTokenError(Exception):
+class ProviderUnavailable(Exception):
+    pass
+
+
+class InvalidLogout(Exception):
+    pass
+
+
+class LogoutFailed(Exception):
     pass

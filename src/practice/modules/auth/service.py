@@ -1,142 +1,155 @@
-import asyncio
 import hashlib
 import secrets
-from collections.abc import Callable
-from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime, timedelta
 
-import jwt
-from argon2 import PasswordHasher
-from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
-from loguru import logger
+import httpx2
+from authlib.integrations.base_client.errors import OAuthError
+from cryptography.fernet import Fernet, InvalidToken
+from joserfc.errors import JoseError
 
-from practice.config import JWT_ALGORITHM, config
-from practice.modules.auth.exceptions import InvalidCredentialsError, InvalidRefreshTokenError
-from practice.modules.auth.models import RefreshToken
-from practice.modules.auth.repository import AuthSessionRepository, RefreshTokenRepository
-from practice.modules.auth.schemas import IssuedTokens
-from practice.modules.users.models import User
+from practice.config import config
+from practice.modules.auth.exceptions import (
+    InvalidLogin,
+    InvalidLogout,
+    ProviderUnavailable,
+)
+from practice.modules.auth.oidc import (
+    OidcClient,
+    callback,
+    client_id,
+    issuer,
+    logout_callback,
+)
+from practice.modules.auth.repository import AuthRepository
 from practice.modules.users.repository import UserRepository
 
-type TransactionFactory = Callable[[], AbstractAsyncContextManager[object]]
-
-SESSION_LIFETIME = timedelta(days=7)
-
-password_hasher = PasswordHasher()
-DUMMY_HASH = password_hasher.hash(secrets.token_urlsafe(32))
+cipher = Fernet(config.auth.encryption_key.get_secret_value())
 
 
-def _token_hash(token: str) -> bytes:
-    return hashlib.sha256(token.encode()).digest()
-
-
-def _build_tokens(user: User, refresh_expires_at: datetime) -> IssuedTokens:
-    ttl = config.jwt.access_token_ttl_seconds
-    access_token = jwt.encode(
-        {
-            "sub": str(user.user_id),
-            "role": user.role,
-            "exp": datetime.now(UTC) + timedelta(seconds=ttl),
-            "iss": config.jwt.issuer,
-            "aud": config.jwt.audience,
-        },
-        config.jwt.signing_key,
-        algorithm=JWT_ALGORITHM,
-    )
-    return IssuedTokens(
-        access_token=access_token,
-        expires_in=ttl,
-        refresh_token=secrets.token_urlsafe(32),
-        refresh_expires_at=refresh_expires_at,
-    )
+def digest(cookie: str) -> bytes:
+    return hashlib.sha256(cookie.encode()).digest()
 
 
 class AuthService:
     def __init__(
-        self,
-        session_repository: AuthSessionRepository,
-        refresh_repository: RefreshTokenRepository,
-        user_repository: UserRepository,
-        transaction: TransactionFactory,
-    ) -> None:
-        self.session_repository = session_repository
-        self.refresh_repository = refresh_repository
-        self.user_repository = user_repository
-        self.transaction = transaction
+        self, sessions: AuthRepository, users: UserRepository, oidc: OidcClient
+    ):
+        self.sessions = sessions
+        self.users = users
+        self.oidc = oidc
 
-    async def login(
-        self, username: str, password: str, refresh_token: str | None
-    ) -> IssuedTokens:
-        user = await self.user_repository.get_by_username(username)
-        stored_hash = user.password_hash if user is not None else None
-
-        try:
-            password_ok = await asyncio.to_thread(
-                password_hasher.verify,
-                stored_hash if stored_hash is not None else DUMMY_HASH,
-                password,
-            )
-        except VerifyMismatchError:
-            password_ok = False
-        except (InvalidHashError, VerificationError):
-            logger.error("Argon2 password verification failed")
-            password_ok = False
-
-        if user is None or stored_hash is None or not password_ok:
-            raise InvalidCredentialsError
-
-        now = datetime.now(UTC)
-        tokens = _build_tokens(user, now + SESSION_LIFETIME)
-        await self.session_repository.update_session(
-            user_id=user.user_id,
-            token_hash=_token_hash(refresh_token) if refresh_token else None,
-            expires_at=tokens.refresh_expires_at,
-            new_refresh_token_hash=_token_hash(tokens.refresh_token),
-            now=now,
+    async def begin(self) -> tuple[str, str]:
+        attempt = await self.oidc.create_authorization_url(callback)
+        browser = secrets.token_urlsafe(32)
+        await self.sessions.save_attempt(
+            attempt["state"],
+            digest(browser),
+            attempt["nonce"],
+            attempt["code_verifier"],
         )
-        return tokens
+        return attempt["url"], browser
 
-    async def refresh(self, refresh_token: str | None) -> IssuedTokens:
-        if not refresh_token:
-            raise InvalidRefreshTokenError
-        token_hash = _token_hash(refresh_token)
-
-        async with self.transaction():
-            session = await self.session_repository.get_for_update_by_token_hash(token_hash)
-            now = datetime.now(UTC)
-            if session is None or session.revoked_at is not None:
-                raise InvalidRefreshTokenError
-            if session.expires_at <= now:
-                raise InvalidRefreshTokenError
-
-            # Сессия заблокирована. Помечаем токен только при первом обмене.
-            if await self.refresh_repository.mark_used(token_hash, now):
-                user = await self.user_repository.get_by_id(session.user_id)
-                if user is None:
-                    raise InvalidRefreshTokenError
-
-                tokens = _build_tokens(user, session.expires_at)
-                await self.refresh_repository.add(
-                    RefreshToken(
-                        token_hash=_token_hash(tokens.refresh_token),
-                        session_id=session.session_id,
-                        issued_at=now,
-                    )
-                )
-                return tokens
-
-            await self.session_repository.revoke(session.session_id, now)
-
-        # Возвращаем ошибку после фиксации отзыва сессии.
-        raise InvalidRefreshTokenError
-
-    async def logout(self, refresh_token: str | None) -> None:
-        if not refresh_token:
-            return
-
-        async with self.transaction():
-            auth_session = await self.session_repository.get_for_update_by_token_hash(
-                _token_hash(refresh_token)
+    async def finish(
+        self, state: str, browser: str, code: str | None, old_cookie: str | None
+    ) -> str:
+        attempt = await self.sessions.consume_attempt(state, digest(browser))
+        if not attempt or not code:
+            raise InvalidLogin
+        try:
+            tokens = await self.oidc.fetch_access_token(
+                grant_type="authorization_code",
+                code=code,
+                redirect_uri=callback,
+                code_verifier=attempt["verifier"],
             )
-            if auth_session is not None and auth_session.revoked_at is None:
-                await self.session_repository.revoke(auth_session.session_id, datetime.now(UTC))
+            if (
+                not tokens.get("access_token")
+                or str(tokens.get("token_type")).lower() != "bearer"
+            ):
+                raise ProviderUnavailable
+            expires_at = datetime.now(UTC) + timedelta(
+                seconds=int(tokens["expires_in"])
+            )
+            claims = await self.oidc.parse_id_token(
+                tokens,
+                nonce=attempt["nonce"],
+                leeway=30,
+                claims_options={"iss": {"value": issuer}, "aud": {"value": client_id}},
+            )
+            if not claims or not isinstance(claims.sub, str) or not claims.sub:
+                raise InvalidLogin
+            info = await self.oidc.userinfo(
+                token={"access_token": tokens["access_token"], "token_type": "Bearer"}
+            )
+            if info.get("sub") != claims.sub or expires_at <= datetime.now(UTC):
+                raise InvalidLogin
+            sid = claims.get("sid")
+            if sid is not None and (not isinstance(sid, str) or not sid):
+                raise InvalidLogin
+            name = info.get("name") or info.get("preferred_username") or claims.sub
+            if not isinstance(name, str):
+                raise InvalidLogin
+        except OAuthError as exc:
+            if exc.error == "invalid_grant":
+                raise InvalidLogin from None
+            raise ProviderUnavailable from None
+        except httpx2.HTTPError:
+            raise ProviderUnavailable from None
+        except (JoseError, ValueError, TypeError, KeyError, OverflowError):
+            raise InvalidLogin from None
+        cookie = secrets.token_urlsafe(32)
+        async with self.sessions.transaction():
+            user_id = await self.users.resolve_identity(issuer, claims.sub, name)
+            if old_cookie:
+                await self.sessions.revoke(digest(old_cookie))
+            await self.sessions.add_session(
+                digest(cookie),
+                user_id,
+                sid,
+                cipher.encrypt(tokens["id_token"].encode()),
+                expires_at,
+            )
+        return cookie
+
+    async def current_user(self, cookie: str | None) -> int:
+        user_id = (
+            await self.sessions.active_user(digest(cookie), issuer) if cookie else None
+        )
+        if user_id is None:
+            raise InvalidLogin
+        return user_id
+
+    async def logout(self, cookie: str | None) -> tuple[str, bool]:
+        state = secrets.token_urlsafe(32)
+        encrypted = (
+            await self.sessions.begin_logout(digest(cookie), digest(state), issuer)
+            if cookie
+            else None
+        )
+        if encrypted:
+            try:
+                hint = cipher.decrypt(encrypted).decode()
+            except InvalidToken:
+                hint = None
+            if hint:
+                result = await self.oidc.create_logout_url(
+                    id_token_hint=hint,
+                    post_logout_redirect_uri=logout_callback,
+                    state=state,
+                )
+                return result["url"], True
+        result = await self.oidc.create_logout_url(client_id=client_id)
+        return result["url"], False
+
+    async def finish_logout(self, cookie: str | None, state: str) -> None:
+        if not cookie or not await self.sessions.finish_logout(
+            digest(cookie), digest(state)
+        ):
+            raise InvalidLogout
+
+    async def backchannel_logout(self, token: str) -> None:
+        claims = await self.oidc.logout_claims(token)
+        if not await self.sessions.accept_logout(
+            issuer, claims["jti"], claims.get("sid"), claims.get("sub")
+        ):
+            raise InvalidLogout

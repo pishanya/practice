@@ -1,11 +1,11 @@
-.PHONY: dev migrate migration-new migration-status migration-rollback seed-dev
+.PHONY: dev migrate migration-new migration-status migration-rollback
 
 DBMATE ?= dbmate
 DBMATE_CMD = $(DBMATE) --migrations-dir ./migrations
 DBMATE_RUN = DBMATE_STRICT=true $(DBMATE_CMD) --no-dump-schema
 
 dev:
-	uv run --env-file .env uvicorn practice.main:app --reload
+	uv run --env-file .env uvicorn --no-access-log practice.main:app --reload
 
 migrate:
 	$(DBMATE_RUN) migrate
@@ -20,10 +20,3 @@ migration-status:
 
 migration-rollback:
 	$(DBMATE_RUN) rollback
-
-seed-dev:
-	uv run --env-file .env sh -ec '\
-		: "$${DATABASE_URL:?Set DATABASE_URL in .env}"; \
-		: "$${DEV_USER_PASSWORD_HASH:?Set DEV_USER_PASSWORD_HASH in .env}"; \
-		: "$${DEV_ADMIN_PASSWORD_HASH:?Set DEV_ADMIN_PASSWORD_HASH in .env}"; \
-		exec psql -X --dbname "$$DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/seed_dev_users.sql'
